@@ -460,6 +460,22 @@ h2 {
     position: relative;
 }
 
+.proyecto-preview.has-image {
+    padding: 0;
+}
+
+.proyecto-preview img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.proyecto-preview.has-image::before,
+.proyecto-preview.has-image::after {
+    display: none;
+}
+
 
 /* Círculos decorativos suaves como en el diseño de referencia */
 .proyecto-preview::before {

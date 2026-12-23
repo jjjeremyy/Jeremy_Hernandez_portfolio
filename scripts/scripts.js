@@ -76,9 +76,13 @@ if (document.readyState === "loading") {
 
     const GITHUB_USERNAME = "jjjeremyy";
     const GITHUB_API_URL = `https://api.github.com/users/${GITHUB_USERNAME}/repos?sort=pushed&per_page=30`;
-    const GITHUB_CACHE_KEY = `github_repos_${GITHUB_USERNAME}_v1`;
+    const GITHUB_CACHE_KEY = `github_repos_${GITHUB_USERNAME}_v3`;
     const GITHUB_CACHE_TTL = 10 * 60 * 1000; // 10 minutos
     const MAX_GITHUB_PROJECTS = 8;
+
+    function isPortfolioProject(name) {
+        return typeof name === "string" && /portafolio|portfolio/i.test(name);
+    }
 
     const CARD_PALETTES = [
         "#E9D8C7", // Arena cálida
@@ -121,14 +125,6 @@ if (document.readyState === "loading") {
             htmlUrl: `https://github.com/${GITHUB_USERNAME}`,
             homepage: ""
         },
-        {
-            name: "Portfolio Interactivo",
-            description: "Diseño web minimalista y accesible con transiciones dinámicas y diseño responsive.",
-            language: "JavaScript",
-            stars: 0,
-            htmlUrl: `https://github.com/${GITHUB_USERNAME}`,
-            homepage: ""
-        }
     ];
 
     function formatRepoName(name) {
@@ -145,6 +141,60 @@ if (document.readyState === "loading") {
             return parsed.protocol === "https:" || parsed.protocol === "http:";
         } catch {
             return false;
+        }
+    }
+
+    function findReadmeImage(markdown, downloadUrl, readmePath) {
+        const references = new Map();
+        for (const match of markdown.matchAll(/^\s*\[([^\]]+)\]:\s*<?([^\s>]+)>?/gm)) {
+            references.set(match[1].toLowerCase(), match[2]);
+        }
+
+        const candidates = [];
+        const images = /!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^\s)]+))[^)]*\)|!\[([^\]]*)\]\[([^\]]*)\]|<img\b[^>]*>/gi;
+        for (const match of markdown.matchAll(images)) {
+            const htmlSrc = match[0].startsWith("<")
+                ? match[0].match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i)
+                : null;
+            const source = match[2] || match[3]
+                || (match[4] !== undefined ? references.get((match[5] || match[4]).toLowerCase()) : "")
+                || (htmlSrc && (htmlSrc[1] || htmlSrc[2] || htmlSrc[3]));
+            if (!source || /shields\.io|badge\.svg|badgen\.net/i.test(source)) continue;
+            try {
+                const base = new URL(downloadUrl);
+                if (source.startsWith("/") && !source.startsWith("//")) {
+                    const depth = readmePath.split("/").length;
+                    const root = new URL("./" + "../".repeat(depth - 1), base);
+                    candidates.push(new URL(source.slice(1), root).href);
+                } else {
+                    candidates.push(new URL(source, base).href);
+                }
+            } catch {
+                // Ignorar rutas de imagen inválidas.
+            }
+        }
+        return candidates.find(isSafeHttpUrl) || "";
+    }
+
+    async function fetchReadmeImage(repoName) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        try {
+            const response = await fetch(
+                "https://api.github.com/repos/" + encodeURIComponent(GITHUB_USERNAME) + "/"
+                    + encodeURIComponent(repoName) + "/readme",
+                { headers: { Accept: "application/vnd.github+json" }, signal: controller.signal }
+            );
+            if (!response.ok) return "";
+            const readme = await response.json();
+            if (!readme.content || !readme.download_url || !readme.path) return "";
+            const bytes = Uint8Array.from(atob(readme.content.replace(/\s/g, "")), char => char.charCodeAt(0));
+            const markdown = new TextDecoder().decode(bytes);
+            return findReadmeImage(markdown, readme.download_url, readme.path);
+        } catch {
+            return "";
+        } finally {
+            clearTimeout(timeout);
         }
     }
 
@@ -173,7 +223,7 @@ if (document.readyState === "loading") {
         const cached = readGitHubCache();
         if (cached && Array.isArray(cached.projects) && cached.projects.length > 0) {
             if (Date.now() - cached.timestamp < GITHUB_CACHE_TTL) {
-                return cached.projects;
+                return cached.projects.filter(project => !isPortfolioProject(project.name));
             }
         }
 
@@ -199,6 +249,7 @@ if (document.readyState === "loading") {
             // Excluir el repositorio de perfil (username/username)
             const withoutProfile = repos.filter(
                 repo => repo && repo.name && repo.name.toLowerCase() !== GITHUB_USERNAME.toLowerCase()
+                    && !isPortfolioProject(repo.name)
             );
 
             // Priorizar repositorios propios (no forks), salvo que haya menos de 2
@@ -213,6 +264,7 @@ if (document.readyState === "loading") {
                 })
                 .slice(0, MAX_GITHUB_PROJECTS)
                 .map(repo => ({
+                    repoName: repo.name,
                     name: formatRepoName(repo.name),
                     description: repo.description || "Repositorio público desarrollado en GitHub.",
                     language: repo.language || "Proyecto",
@@ -224,16 +276,21 @@ if (document.readyState === "loading") {
                 }));
 
             if (mapped.length === 0) {
-                return cached?.projects?.length ? cached.projects : FALLBACK_PROJECTS;
+                return cached?.projects?.length
+                    ? cached.projects.filter(project => !isPortfolioProject(project.name))
+                    : FALLBACK_PROJECTS;
             }
 
+            await Promise.all(mapped.map(async project => {
+                project.imageUrl = await fetchReadmeImage(project.repoName);
+            }));
             writeGitHubCache(mapped);
             return mapped;
         } catch (error) {
             clearTimeout(timeoutId);
             console.warn("No se pudieron cargar los repositorios de GitHub, usando respaldo:", error);
             if (cached && Array.isArray(cached.projects) && cached.projects.length > 0) {
-                return cached.projects;
+                return cached.projects.filter(project => !isPortfolioProject(project.name));
             }
             return FALLBACK_PROJECTS;
         }
@@ -269,6 +326,19 @@ if (document.readyState === "loading") {
 
         const preview = document.createElement("div");
         preview.className = "proyecto-preview";
+        const imagePath = project.imageUrl;
+        if (imagePath) {
+            const image = document.createElement("img");
+            image.src = imagePath;
+            image.alt = `Vista previa de ${project.name}`;
+            image.loading = "lazy";
+            image.addEventListener("error", () => {
+                image.remove();
+                preview.classList.remove("has-image");
+            }, { once: true });
+            preview.classList.add("has-image");
+            preview.appendChild(image);
+        }
 
         const details = document.createElement("div");
         details.className = "proyecto-detalles";
